@@ -537,6 +537,35 @@ def choose_repo(user, since, until, here, guided):
     sys.exit(f"{user} a contribué à plusieurs dépôts {period_phrase(since, until)} : passer --repo.\n{listing}")
 
 
+def file_actions(path):
+    found = {}
+    opener = shutil.which("open") or shutil.which("xdg-open")
+    if opener:
+        found["Ouvrir le PDF"] = ([opener, str(path)], None)
+        reveal = [opener, "-R", str(path)] if Path(opener).name == "open" else [opener, str(path.parent)]
+        found["Montrer dans le dossier"] = (reveal, None)
+    for copier in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        if shutil.which(copier[0]):
+            found["Copier le chemin"] = (copier, str(path))
+            break
+    return found
+
+
+def show_file(path, guided):
+    if sys.stdout.isatty():
+        print(f"\033]8;;{path.as_uri()}\033\\{path}\033]8;;\033\\")
+    else:
+        print(path)
+    actions = file_actions(path)
+    if not (guided and actions):
+        return
+    done = "Terminer"
+    picked = ask("choose", "--header", "Relevé prêt", *actions, done)
+    if picked != done:
+        command, text = actions[picked]
+        subprocess.run(command, input=text, text=True, check=False)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="gh cra", description=__doc__.splitlines()[0])
     parser.add_argument("--month", type=month, help="mois AAAA-MM, le mois en cours par défaut")
@@ -566,14 +595,14 @@ def main():
     data = gather(repo, user, since, until)
     folder = Path.home() / "Downloads"
     name = f"contributions-{user}-{repo.split('/')[1]}-{since:%Y-%m-%d}-{until:%Y-%m-%d}.pdf"
-    path = args.output or (folder if folder.is_dir() else Path.cwd()) / name
+    path = (args.output or (folder if folder.is_dir() else Path.cwd()) / name).resolve()
     write_pdf(data, path, args.font or settings.get("font"), settings.get("mono_font"))
 
     print(f"{user} · {repo} · {period_label(since, until)}")
     print(f"  commits sur {data['branch']} : {len(data['mine'])} en auteur, {len(data['shared'])} en co-auteur")
     print(f"  PR fusionnées : {len(data['merged'])}, PR relues : {len(data['reviewed'])}, "
           f"issues ouvertes : {len(data['issues'])}")
-    print(path)
+    show_file(path, guided)
 
 
 if __name__ == "__main__":

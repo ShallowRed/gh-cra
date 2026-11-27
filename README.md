@@ -31,7 +31,7 @@ Dans un script :
 gh cra --repo owner/name --user login --month 2026-11
 ```
 
-`gh cra --help` liste les options. Le PDF va dans `~/Downloads`, ou dans le dossier courant quand ce dossier manque.
+`gh cra --help` liste les options. Le PDF va dans `~/Downloads`, ou dans le dossier courant quand ce dossier manque. L'extension affiche son chemin en lien cliquable dans les terminaux qui les gèrent, puis, avec gum, propose d'ouvrir le PDF, de le montrer dans son dossier ou de copier son chemin.
 
 ## Police
 
