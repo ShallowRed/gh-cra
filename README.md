@@ -4,12 +4,12 @@ Extension de [GitHub CLI](https://cli.github.com/) qui écrit en PDF le relevé 
 
 - les commits arrivés sur la branche par défaut, en auteur et en co-auteur, avec leurs lignes ;
 - les PR fusionnées, les PR de collègues relues et les issues ouvertes, chacune avec son lien ;
-- les commits par semaine ;
+- les commits, les PR relues et les issues de chaque semaine, en graphique ;
 - les liens GitHub et les commandes git qui recalculent chaque total.
 
 ## Installation
 
-Il faut [uv](https://docs.astral.sh/uv/), qui installe la bibliothèque PDF au premier lancement, et `gh` connecté au compte qui lit le dépôt (`gh auth login`). [gum](https://github.com/charmbracelet/gum) est facultatif : avec lui, l'extension demande le dépôt, le compte et le mois qu'on n'a pas passés en option.
+Il faut [uv](https://docs.astral.sh/uv/), qui installe Playwright au premier lancement, et `gh` connecté au compte qui lit le dépôt (`gh auth login`). Le PDF s'imprime avec Google Chrome quand il est installé, sinon avec un Chromium que Playwright télécharge au premier lancement. Les graphiques sont faits avec [Observable Plot](https://observablehq.com/plot/), chargé depuis jsDelivr. [gum](https://github.com/charmbracelet/gum) est facultatif : avec lui, l'extension demande le dépôt, le compte et le mois qu'on n'a pas passés en option.
 
 ```bash
 gh extension install ShallowRed/gh-cra
@@ -30,6 +30,17 @@ gh cra --repo owner/name --user login --month 2026-11
 ```
 
 `gh cra --help` liste les options. Le PDF va dans `~/Downloads`, ou dans le dossier courant quand ce dossier manque.
+
+## Police
+
+Le texte prend la police du système, ou une famille de [Google Fonts](https://fonts.google.com/) déclarée dans `~/.config/gh-cra/config.toml` :
+
+```toml
+font = "Lexend Deca"
+mono_font = "JetBrains Mono"
+```
+
+`mono_font` règle la police des commandes. L'option `--font` remplace `font` pour un relevé.
 
 ## Comment les chiffres sont comptés
 

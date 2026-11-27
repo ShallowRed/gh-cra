@@ -1,30 +1,29 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["reportlab>=4.2"]
+# dependencies = ["playwright>=1.49"]
 # ///
 """Écrit en PDF le relevé des contributions d'un compte GitHub à un dépôt sur un mois, avec le lien ou la commande qui prouve chaque chiffre.
 
 Les dates sont des jours entiers dans le fuseau de la machine, bornes comprises. Sans option, et quand gum est installé,
-le script demande le dépôt, le compte et le mois.
+le script demande le dépôt, le compte et le mois. La police se règle dans ~/.config/gh-cra/config.toml.
 """
 import argparse
+import html
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from datetime import date, datetime, time as day_time, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from xml.sax.saxutils import escape
+from urllib.request import urlopen
 
-from reportlab.graphics.shapes import Drawing, Line, Rect, String
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.units import mm
-from reportlab.platypus import BaseDocTemplate, Frame, KeepTogether, PageTemplate, Paragraph, Spacer, Table, TableStyle
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 HISTORY = """
 query($owner: String!, $name: String!, $since: GitTimestamp!, $until: GitTimestamp!, $after: String) {
@@ -62,13 +61,6 @@ query($login: String!, $from: DateTime!, $to: DateTime!) {
 MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
           "novembre", "décembre"]
 STATES = {"OPEN": "ouverte", "MERGED": "fusionnée", "CLOSED": "fermée"}
-
-INK = colors.HexColor("#161616")
-MUTED = colors.HexColor("#666666")
-RULE = colors.HexColor("#dddddd")
-ACCENT = colors.HexColor("#000091")
-ADDED = colors.HexColor("#18753c")
-REMOVED = colors.HexColor("#ce0500")
 
 
 def run(*args):
@@ -161,15 +153,6 @@ def lines(commits):
     return sum(c["additions"] for c in commits), sum(c["deletions"] for c in commits)
 
 
-def weeks(data):
-    count = Counter(week_start(local_day(c["committedDate"])) for c in data["mine"])
-    week, found = week_start(data["since"]), []
-    while week <= data["until"]:
-        found.append((week, count[week]))
-        week += timedelta(days=7)
-    return found
-
-
 def period_label(since, until):
     if since.day == 1 and since.year == until.year and since.month == until.month:
         last = (since.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
@@ -180,10 +163,6 @@ def period_label(since, until):
 
 def opened_label(opened):
     return ", ".join(f"{n} {STATES.get(s, s.lower())}{'s' if n > 1 else ''}" for s, n in opened.items())
-
-
-def plain(text):
-    return escape(text.encode("cp1252", "replace").decode("cp1252"))
 
 
 def search_url(repo, query):
@@ -210,179 +189,262 @@ def verification(data):
     ]
 
 
-STYLES = {
-    "title": ParagraphStyle("title", fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=INK),
-    "subtitle": ParagraphStyle("subtitle", fontName="Helvetica", fontSize=10, leading=14, textColor=MUTED),
-    "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=12, leading=16, textColor=INK,
-                         spaceBefore=14, spaceAfter=6),
-    "body": ParagraphStyle("body", fontName="Helvetica", fontSize=9, leading=12.5, textColor=INK),
-    "cell": ParagraphStyle("cell", fontName="Helvetica", fontSize=8.5, leading=11, textColor=INK),
-    "muted": ParagraphStyle("muted", fontName="Helvetica", fontSize=8.5, leading=11, textColor=MUTED),
-    "figure": ParagraphStyle("figure", fontName="Helvetica-Bold", fontSize=22, leading=26, textColor=INK),
-    "code": ParagraphStyle("code", fontName="Courier", fontSize=7.5, leading=10, textColor=INK, wordWrap="CJK",
-                           leftIndent=8, spaceBefore=2),
+CSS = """
+:root {
+  --font: %(font)s;
+  --mono: %(mono)s;
+  --ink: #161616;
+  --muted: #5f5f5f;
+  --rule: #e3e3e3;
+  --accent: #000091;
+  --added: #18753c;
+  --removed: #ce0500;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
 }
+@page {
+  size: A4;
+  margin: 18mm 19mm 20mm;
+  @bottom-left { content: %(footer)s; font: 400 10px var(--font); color: #5f5f5f; }
+  @bottom-right { content: "page " counter(page) " sur " counter(pages); font: 400 10px var(--font); color: #5f5f5f; }
+}
+* { box-sizing: border-box; margin: 0; }
+body { font: 400 12px/1.5 var(--font); color: var(--ink); background: #fff; -webkit-print-color-adjust: exact; }
+a { color: var(--accent); text-decoration: none; }
+h1 { font-size: 24px; line-height: 32px; font-weight: 500; }
+h2 { font-size: 15px; line-height: 20px; font-weight: 500; margin: var(--space-8) 0 var(--space-3); break-after: avoid; }
+.meta { color: var(--muted); margin-top: var(--space-1); }
+.figures { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--space-4); margin-top: var(--space-6);
+  padding-top: var(--space-4); border-top: 1px solid var(--rule); }
+.figures strong { display: block; font-size: 32px; line-height: 40px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.figures span { color: var(--muted); }
+.facts { list-style: none; padding: 0; margin-top: var(--space-4); }
+.added { color: var(--added); }
+.removed { color: var(--removed); }
+.num, .added, .removed { font-variant-numeric: tabular-nums; white-space: nowrap; }
+table { width: 100%%; border-collapse: collapse; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+th { font-weight: 400; color: var(--muted); text-align: left; }
+th, td { padding: var(--space-1) var(--space-3) var(--space-1) 0; font-size: 11px; line-height: 16px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th:last-child, td:last-child { padding-right: 0; }
+.date { width: 48px; font-variant-numeric: tabular-nums; }
+.ref { width: 64px; }
+.aside { width: 96px; }
+.num { text-align: right; }
+.note { display: block; color: var(--muted); }
+.chart svg { display: block; overflow: visible; }
+.verify p { margin-top: var(--space-3); break-inside: avoid; }
+.verify code { display: block; margin-top: var(--space-1); padding-left: var(--space-3); font: 400 10px/1.5 var(--mono);
+  overflow-wrap: anywhere; }
+"""
+
+PLOT = """
+import * as Plot from "https://cdn.jsdelivr.net/npm/@observablehq/plot@0.6.17/+esm";
+const rows = %(rows)s;
+const kinds = [...new Set(rows.map((r) => r.kind))];
+const weeks = [...new Set(rows.map((r) => r.week))];
+const style = getComputedStyle(document.documentElement);
+const color = (name) => style.getPropertyValue(name).trim();
+document.querySelector("#weeks").append(Plot.plot({
+  width: 650,
+  height: 96 * kinds.length + 24,
+  marginLeft: 0,
+  marginRight: 0,
+  marginTop: 0,
+  marginBottom: 24,
+  style: {fontFamily: "inherit", fontSize: "11px", color: color("--ink"), fontVariantNumeric: "tabular-nums"},
+  x: {domain: weeks, label: null, padding: 0.4, tickSize: 0, tickPadding: 8},
+  y: {axis: null, insetTop: 40},
+  fy: {domain: kinds, axis: null, padding: 0.2},
+  marks: [
+    Plot.text(kinds, {fy: (kind) => kind, text: (kind) => kind, frameAnchor: "top-left", dy: 8,
+      fill: color("--muted")}),
+    Plot.barY(rows, {x: "week", y: "count", fy: "kind", fill: color("--accent")}),
+    Plot.text(rows, {x: "week", y: "count", fy: "kind", text: "count", dy: -8, fontWeight: 500}),
+    Plot.ruleY([0], {stroke: color("--rule")}),
+  ],
+}));
+await document.fonts.ready;
+window.ready = true;
+"""
+
+
+def h(text):
+    return html.escape(str(text))
+
+
+def css_string(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def family(name, fallback):
+    return f'"{name}", {fallback}' if name else fallback
+
+
+def number(value):
+    return f"{value:,}".replace(",", "\u202f")
+
+
+def diff_html(additions, deletions):
+    return f'<span class="added">+{number(additions)}</span> <span class="removed">\u2212{number(deletions)}</span>'
 
 
 def link(url, text):
-    return f'<link href="{escape(url)}" color="#000091">{plain(text)}</link>'
+    return f'<a href="{h(url)}">{h(text)}</a>'
 
 
-def diff_markup(additions, deletions):
-    return f'<font color="#18753c">+{additions}</font> <font color="#ce0500">-{deletions}</font>'
+def font_link(names):
+    links = []
+    for name in filter(None, names):
+        for query in (f"{name}:wght@300;400;500", name):
+            url = f"https://fonts.googleapis.com/css2?family={quote(query)}&display=block"
+            try:
+                urlopen(url, timeout=10).close()
+            except (HTTPError, URLError):
+                continue
+            links.append(f'<link rel="stylesheet" href="{h(url)}">')
+            break
+        else:
+            print(f"Police « {name} » introuvable sur Google Fonts : police du système à la place.", file=sys.stderr)
+    return "".join(links)
 
 
-def figures(data):
-    tiles = [(len(data["mine"]), f"commits sur {data['branch']}"), (len(data["merged"]), "PR fusionnées"),
-             (len(data["reviewed"]), "PR de collègues relues"), (len(data["issues"]), "issues ouvertes")]
-    cells = [[Paragraph(str(value), STYLES["figure"]) for value, _ in tiles],
-             [Paragraph(label, STYLES["muted"]) for _, label in tiles]]
-    table = Table(cells, colWidths=[43 * mm] * 4, hAlign="LEFT")
-    table.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 1.5, ACCENT), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-                               ("TOPPADDING", (0, 0), (-1, 0), 6), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
-    return table
+def week_label(first, last):
+    if first == last:
+        return f"{first:%d/%m}"
+    return f"{first:%d}\u2013{last:%d/%m}" if first.month == last.month else f"{first:%d/%m}\u2013{last:%d/%m}"
 
 
-def details(data):
-    added, removed = lines(data["mine"])
-    total = len(data["history"])
-    facts = [f"{len(data['mine'])} des {total} commits arrivés sur {data['branch']} dans la période, "
-             f"soit {100 * len(data['mine']) / total:.0f} %." if total else None,
-             f"Lignes de ces commits : {diff_markup(added, removed)}, tous fichiers compris."]
-    if data["shared"]:
-        facts.append(f"{len(data['shared'])} commits en co-auteur en plus, avec {diff_markup(*lines(data['shared']))} "
-                     "lignes.")
-    if data["stacked"]:
-        facts.append(f"{len(data['stacked'])} PR fusionnées dans la branche d'une autre PR, qui arrive ensuite "
-                     f"sur {data['branch']}.")
-    if data["opened"]:
-        facts.append(f"PR ouvertes dans la période : {sum(data['opened'].values())} "
-                     f"({opened_label(data['opened'])}).")
-    return [Paragraph(fact, STYLES["body"]) for fact in facts if fact]
-
-
-def chart(data):
-    counts = weeks(data)
-    width, height, base, top = 172 * mm, 34 * mm, 12, max((n for _, n in counts), default=0) or 1
-    drawing = Drawing(width, height)
-    slot = width / len(counts)
-    bar = min(18 * mm, slot * 0.55)
-    drawing.add(Line(0, base, width, base, strokeColor=RULE, strokeWidth=0.5))
-    for index, (week, count) in enumerate(counts):
-        x = index * slot + (slot - bar) / 2
-        size = (height - base - 14) * count / top
-        if count:
-            drawing.add(Rect(x, base, bar, size, fillColor=ACCENT, strokeColor=None))
-        drawing.add(String(x + bar / 2, base + size + 3, str(count), fontName="Helvetica-Bold", fontSize=8,
-                           fillColor=INK, textAnchor="middle"))
-        days = f"{max(week, data['since']):%d/%m} au {min(week + timedelta(days=6), data['until']):%d/%m}"
-        drawing.add(String(x + bar / 2, 2, days, fontName="Helvetica", fontSize=7.5,
-                           fillColor=MUTED, textAnchor="middle"))
-    return drawing
-
-
-def listing(rows, widths):
-    table = Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
-    table.setStyle(TableStyle([
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, 0), 8),
-        ("TEXTCOLOR", (0, 0), (-1, 0), MUTED), ("LINEBELOW", (0, 0), (-1, -1), 0.4, RULE),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6), ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
-    return table
-
-
-def cell(text, style="cell"):
-    return Paragraph(text, STYLES[style])
-
-
-def merged_rows(data):
-    rows = [["Fusion", "Titre", "PR", "Lignes"]]
-    for pr in data["merged"]:
-        title = plain(pr["title"])
-        if pr in data["stacked"]:
-            title += f'<br/><font color="#666666">dans la branche {plain(pr["baseRefName"])}</font>'
-        rows.append([cell(f"{local_day(pr['mergedAt']):%d/%m}"), cell(title), cell(link(pr["url"], f"#{pr['number']}")),
-                     cell(diff_markup(pr["additions"], pr["deletions"]))])
+def chart_rows(data):
+    kinds = [(f"Commits sur {data['branch']}", [local_day(c["committedDate"]) for c in data["mine"]]),
+             ("PR relues", [local_day(p["reviewedAt"]) for p in data["reviewed"]]),
+             ("Issues ouvertes", [local_day(n["occurredAt"]) for n in data["issues"]])]
+    starts = []
+    week = week_start(data["since"])
+    while week <= data["until"]:
+        starts.append(week)
+        week += timedelta(days=7)
+    rows = []
+    for kind, days in kinds:
+        count = Counter(week_start(day) for day in days)
+        for week in starts:
+            label = week_label(max(week, data["since"]), min(week + timedelta(days=6), data["until"]))
+            rows.append({"kind": kind, "week": label, "count": count[week]})
     return rows
 
 
-def shared_rows(data):
-    rows = [["Fusion", "Titre", "PR", "Lignes"]]
-    for commit in data["shared"]:
+def table(head, rows):
+    cells = "".join(f'<th class="{cls}">{h(label)}</th>' for label, cls in head)
+    body = "".join("<tr>" + "".join(f'<td class="{cls}">{value}</td>' for (_, cls), value in zip(head, row)) + "</tr>"
+                   for row in rows)
+    return f"<table><thead><tr>{cells}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def section(title, content):
+    return f"<section><h2>{h(title)}</h2>{content}</section>"
+
+
+def facts(data):
+    total = len(data["history"])
+    found = []
+    if total:
+        found.append(f"{number(len(data['mine']))} des {number(total)} commits arrivés sur {h(data['branch'])} dans la "
+                     f"période, soit {100 * len(data['mine']) / total:.0f}\u202f%.")
+    found.append(f"Lignes de ces commits : {diff_html(*lines(data['mine']))}, tous fichiers compris.")
+    if data["shared"]:
+        found.append(f"{len(data['shared'])} commits en co-auteur en plus, avec {diff_html(*lines(data['shared']))} "
+                     "lignes.")
+    if data["stacked"]:
+        found.append(f"{len(data['stacked'])} PR fusionnées dans la branche d'une autre PR, qui arrive ensuite sur "
+                     f"{h(data['branch'])}.")
+    if data["opened"]:
+        found.append(f"PR ouvertes dans la période : {sum(data['opened'].values())} ({opened_label(data['opened'])}).")
+    return '<ul class="facts">' + "".join(f"<li>{fact}</li>" for fact in found) + "</ul>"
+
+
+def page_html(data, font, mono):
+    period = period_label(data["since"], data["until"])
+    who = f"{data['name']} ({data['user']})" if data["name"] else data["user"]
+    head = [("Fusion", "date"), ("Titre", ""), ("PR", "ref"), ("Lignes", "aside num")]
+    merged = [[f"{local_day(p['mergedAt']):%d/%m}",
+               h(p["title"]) + (f'<span class="note">dans la branche {h(p["baseRefName"])}</span>'
+                                if p in data["stacked"] else ""),
+               link(p["url"], f"#{p['number']}"), diff_html(p["additions"], p["deletions"])] for p in data["merged"]]
+    shared = []
+    for commit in sorted(data["shared"], key=lambda c: c["committedDate"]):
         pr = commit["associatedPullRequests"]["nodes"]
         title, target = (pr[0]["title"], link(pr[0]["url"], f"#{pr[0]['number']}")) if pr else \
             (commit["messageHeadline"], link(commit["url"], commit["url"].rsplit("/", 1)[1][:7]))
-        rows.append([cell(f"{local_day(commit['committedDate']):%d/%m}"), cell(plain(title)), cell(target),
-                     cell(diff_markup(commit["additions"], commit["deletions"]))])
-    return rows
-
-
-def reviewed_rows(data):
-    rows = [["Revue", "Titre", "PR", "Auteur"]]
-    for pr in data["reviewed"]:
-        rows.append([cell(f"{local_day(pr['reviewedAt']):%d/%m}"), cell(plain(pr["title"])),
-                     cell(link(pr["url"], f"#{pr['number']}")), cell(plain(pr["author"]["login"]), "muted")])
-    return rows
-
-
-def issue_rows(data):
-    rows = [["Date", "Titre", "Issue", ""]]
-    for node in data["issues"]:
-        issue = node["issue"]
-        rows.append([cell(f"{local_day(node['occurredAt']):%d/%m}"), cell(plain(issue["title"])),
-                     cell(link(issue["url"], f"#{issue['number']}")), ""])
-    return rows
-
-
-def section(title, rows, widths):
-    return [KeepTogether([Paragraph(title, STYLES["h2"]), listing(rows[:2], widths)]), listing(rows[2:], widths)] \
-        if len(rows) > 2 else [Paragraph(title, STYLES["h2"]), listing(rows, widths)]
-
-
-def write_pdf(data, path):
-    period = period_label(data["since"], data["until"])
-    who = f"{data['name']} ({data['user']})" if data["name"] else data["user"]
-    footer = f"{data['user']} · {data['repo']} · {period}"
-
-    def decorate(canvas, document):
-        canvas.saveState()
-        canvas.setFont("Helvetica", 7.5)
-        canvas.setFillColor(MUTED)
-        canvas.drawString(document.leftMargin, 10 * mm, plain(footer))
-        canvas.drawRightString(A4[0] - document.rightMargin, 10 * mm, f"page {document.page}")
-        canvas.restoreState()
-
-    document = BaseDocTemplate(str(path), pagesize=A4, leftMargin=19 * mm, rightMargin=19 * mm, topMargin=18 * mm,
-                               bottomMargin=18 * mm, title=f"Contributions à {data['repo']}, {period}", author=who,
-                               subject="Relevé des contributions GitHub")
-    frame = Frame(document.leftMargin, document.bottomMargin, document.width, document.height, leftPadding=0,
-                  rightPadding=0, topPadding=0, bottomPadding=0)
-    document.addPageTemplates([PageTemplate(frames=[frame], onPage=decorate)])
-    widths = [14 * mm, 120 * mm, 16 * mm, 22 * mm]
-    story = [
-        Paragraph(f"Contributions à {plain(data['repo'])}", STYLES["title"]),
-        Spacer(1, 3),
-        Paragraph(f"{plain(who)}, {plain(period)}. Branche {plain(data['branch'])}. Relevé établi le "
-                  f"{datetime.now():%d/%m/%Y à %H:%M} à partir de l'API GitHub.", STYLES["subtitle"]),
-        Spacer(1, 12), figures(data), Spacer(1, 8), *details(data),
-        Paragraph(f"Commits sur {plain(data['branch'])} par semaine", STYLES["h2"]), chart(data),
+        shared.append([f"{local_day(commit['committedDate']):%d/%m}", h(title), target,
+                       diff_html(commit["additions"], commit["deletions"])])
+    reviewed = [[f"{local_day(p['reviewedAt']):%d/%m}", h(p["title"]), link(p["url"], f"#{p['number']}"),
+                 h(p["author"]["login"])] for p in data["reviewed"]]
+    issues = [[f"{local_day(n['occurredAt']):%d/%m}", h(n["issue"]["title"]),
+               link(n["issue"]["url"], f"#{n['issue']['number']}"), ""] for n in data["issues"]]
+    figures = [(len(data["mine"]), f"commits sur {data['branch']}"), (len(data["merged"]), "PR fusionnées"),
+               (len(data["reviewed"]), "PR de collègues relues"), (len(data["issues"]), "issues ouvertes")]
+    checks = "".join(
+        f"<p>{h(text)}" + (f"<code>{link(url, url)}</code>" if url else "")
+        + "".join(f"<code>{h(command)}</code>" for command in commands or []) + "</p>"
+        for text, url, commands in verification(data))
+    parts = [
+        f"<h1>Contributions à {h(data['repo'])}</h1>",
+        f'<p class="meta">{h(who)}, {h(period)}. Branche {h(data["branch"])}. Relevé établi le '
+        f"{datetime.now():%d/%m/%Y à %H:%M} à partir de l'API GitHub.</p>",
+        '<div class="figures">' + "".join(f"<div><strong>{number(v)}</strong><span>{h(label)}</span></div>"
+                                          for v, label in figures) + "</div>",
+        facts(data),
+        section("Activité par semaine", '<div class="chart" id="weeks"></div>'),
+        section(f"PR fusionnées ({len(merged)})", table(head, merged)),
+        section(f"Commits en co-auteur ({len(shared)})", table(head, shared)) if shared else "",
+        section(f"PR de collègues relues ({len(reviewed)})",
+                table([("Revue", "date"), ("Titre", ""), ("PR", "ref"), ("Auteur", "aside")], reviewed)),
+        section(f"Issues ouvertes ({len(issues)})",
+                table([("Date", "date"), ("Titre", ""), ("Issue", "ref"), ("", "aside")], issues)),
+        '<section class="verify"><h2>Vérifier ces chiffres</h2><p>Chaque numéro de PR, d\'issue ou de commit '
+        "ci-dessus est un lien vers sa page GitHub. Les liens et les commandes ci-dessous donnent les mêmes totaux "
+        f"pour la même période.</p>{checks}</section>",
     ]
-    story += section(f"PR fusionnées ({len(data['merged'])})", merged_rows(data), widths)
-    if data["shared"]:
-        story += section(f"Commits en co-auteur ({len(data['shared'])})", shared_rows(data), widths)
-    story += section(f"PR de collègues relues ({len(data['reviewed'])})", reviewed_rows(data), widths)
-    story += section(f"Issues ouvertes ({len(data['issues'])})", issue_rows(data), widths)
-    story.append(Paragraph("Vérifier ces chiffres", STYLES["h2"]))
-    story.append(Paragraph("Chaque numéro de PR, d'issue ou de commit ci-dessus est un lien vers sa page GitHub. "
-                           "Les liens et les commandes ci-dessous donnent les mêmes totaux pour la même période.", STYLES["body"]))
-    for text, url, commands in verification(data):
-        block = [Spacer(1, 6), Paragraph(plain(text), STYLES["body"])]
-        if url:
-            block.append(Paragraph(link(url, url), STYLES["code"]))
-        block += [Paragraph(plain(command), STYLES["code"]) for command in commands or []]
-        story.append(KeepTogether(block))
-    document.build(story)
+    style = CSS % {"font": family(font, "system-ui, sans-serif"),
+                   "mono": family(mono, 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'),
+                   "footer": css_string(f"{data['user']} · {data['repo']} · {period}")}
+    return (f'<!doctype html><html lang="fr"><head><meta charset="utf-8">'
+            f"<title>Contributions à {h(data['repo'])}, {h(period)}</title>{font_link([font, mono])}"
+            f"<style>{style}</style></head><body>{''.join(parts)}"
+            f'<script type="module">{PLOT % {"rows": json.dumps(chart_rows(data))}}</script></body></html>')
+
+
+def browser(playwright):
+    try:
+        return playwright.chromium.launch(channel="chrome")
+    except PlaywrightError:
+        pass
+    try:
+        return playwright.chromium.launch()
+    except PlaywrightError:
+        print("Installation de Chromium pour l'impression du PDF…", file=sys.stderr)
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+        return playwright.chromium.launch()
+
+
+def write_pdf(data, path, font, mono):
+    with sync_playwright() as playwright:
+        chrome = browser(playwright)
+        page = chrome.new_page()
+        page.set_content(page_html(data, font, mono), wait_until="networkidle")
+        page.wait_for_function("window.ready === true", timeout=30000)
+        page.pdf(path=str(path), prefer_css_page_size=True, print_background=True, tagged=True, outline=True)
+        chrome.close()
+
+
+def config():
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "gh-cra" / "config.toml"
+    return tomllib.loads(path.read_text()) if path.is_file() else {}
 
 
 def month(text):
@@ -435,7 +497,9 @@ def main():
     parser.add_argument("--repo", help="dépôt propriétaire/nom, celui du dossier courant par défaut")
     parser.add_argument("--user", help="compte GitHub, celui connecté à gh par défaut")
     parser.add_argument("--output", type=Path, help="fichier PDF, dans ~/Downloads par défaut")
+    parser.add_argument("--font", help="famille Google Fonts du texte, celle de config.toml par défaut")
     args = parser.parse_args()
+    settings = config()
 
     guided = gum_ready()
     repo = args.repo or current_repo()
@@ -458,7 +522,7 @@ def main():
     folder = Path.home() / "Downloads"
     name = f"contributions-{user}-{repo.split('/')[1]}-{since:%Y-%m-%d}-{until:%Y-%m-%d}.pdf"
     path = args.output or (folder if folder.is_dir() else Path.cwd()) / name
-    write_pdf(data, path)
+    write_pdf(data, path, args.font or settings.get("font"), settings.get("mono_font"))
 
     print(f"{user} · {repo} · {period_label(since, until)}")
     print(f"  commits sur {data['branch']} : {len(data['mine'])} en auteur, {len(data['shared'])} en co-auteur")
