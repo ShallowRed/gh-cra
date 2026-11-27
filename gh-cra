@@ -58,6 +58,16 @@ query($login: String!, $from: DateTime!, $to: DateTime!) {
   } }
 }
 """
+REPOSITORIES = """
+query($login: String!, $from: DateTime!, $to: DateTime!) {
+  user(login: $login) { contributionsCollection(from: $from, to: $to) {
+    commitContributionsByRepository(maxRepositories: 100) { %(group)s }
+    pullRequestContributionsByRepository(maxRepositories: 100) { %(group)s }
+    pullRequestReviewContributionsByRepository(maxRepositories: 100) { %(group)s }
+    issueContributionsByRepository(maxRepositories: 100) { %(group)s }
+  } }
+}
+""" % {"group": "repository { nameWithOwner } contributions { totalCount }"}
 MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
           "novembre", "décembre"]
 STATES = {"OPEN": "ouverte", "MERGED": "fusionnée", "CLOSED": "fermée"}
@@ -115,10 +125,25 @@ def week_start(day):
     return day - timedelta(days=day.weekday())
 
 
+def bounds(since, until):
+    return (datetime.combine(since, day_time.min).astimezone(),
+            datetime.combine(until + timedelta(days=1), day_time.min).astimezone())
+
+
+def repositories(user, since, until):
+    start, end = bounds(since, until)
+    calendar = graphql(REPOSITORIES, login=user, **{"from": start.isoformat(), "to": end.isoformat()})["user"][
+        "contributionsCollection"]
+    count = Counter()
+    for groups in calendar.values():
+        for group in groups:
+            count[group["repository"]["nameWithOwner"]] += group["contributions"]["totalCount"]
+    return count.most_common()
+
+
 def gather(repo, user, since, until):
     owner, name = repo.split("/")
-    start = datetime.combine(since, day_time.min).astimezone()
-    end = datetime.combine(until + timedelta(days=1), day_time.min).astimezone()
+    start, end = bounds(since, until)
     days = f"{since.isoformat()}..{until.isoformat()}"
     profile = graphql(CONTRIBUTIONS, login=user, **{"from": start.isoformat(), "to": end.isoformat()})["user"]
     calendar = profile["contributionsCollection"]
@@ -159,6 +184,11 @@ def period_label(since, until):
         label = f"{MONTHS[since.month - 1]} {since.year}"
         return label if until == last else f"{label}, du 1er au {until.day}"
     return f"du {since:%d/%m/%Y} au {until:%d/%m/%Y}"
+
+
+def period_phrase(since, until):
+    label = period_label(since, until)
+    return label if label.startswith("du ") else f"en {label}"
 
 
 def opened_label(opened):
@@ -489,12 +519,31 @@ def choose_period():
     return date.fromisoformat(since), date.fromisoformat(until)
 
 
+def choose_repo(user, since, until, here, guided):
+    found = repositories(user, since, until)
+    if here and here not in dict(found):
+        found.insert(0, (here, 0))
+    if not found:
+        sys.exit(f"Aucune contribution de {user} {period_phrase(since, until)} : passer --repo propriétaire/nom.")
+    if guided:
+        labels = {f"{repo}  ({n} contribution{'s' if n > 1 else ''})": repo for repo, n in found}
+        selected = next(label for label, repo in labels.items() if repo == (here or found[0][0]))
+        return labels[ask("choose", "--header", "Dépôt", "--selected", selected, *labels)]
+    if here:
+        return here
+    if len(found) == 1:
+        return found[0][0]
+    listing = "\n".join(f"  {repo}  ({n})" for repo, n in found)
+    sys.exit(f"{user} a contribué à plusieurs dépôts {period_phrase(since, until)} : passer --repo.\n{listing}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="gh cra", description=__doc__.splitlines()[0])
     parser.add_argument("--month", type=month, help="mois AAAA-MM, le mois en cours par défaut")
     parser.add_argument("--since", type=date.fromisoformat, help="premier jour AAAA-MM-JJ, à la place du mois")
     parser.add_argument("--until", type=date.fromisoformat, help="dernier jour AAAA-MM-JJ, à la place du mois")
-    parser.add_argument("--repo", help="dépôt propriétaire/nom, celui du dossier courant par défaut")
+    parser.add_argument("--repo", help="dépôt propriétaire/nom ; par défaut celui du dossier courant, sinon le dépôt "
+                        "choisi parmi ceux où le compte a contribué dans la période")
     parser.add_argument("--user", help="compte GitHub, celui connecté à gh par défaut")
     parser.add_argument("--output", type=Path, help="fichier PDF, dans ~/Downloads par défaut")
     parser.add_argument("--font", help="famille Google Fonts du texte, celle de config.toml par défaut")
@@ -502,11 +551,6 @@ def main():
     settings = config()
 
     guided = gum_ready()
-    repo = args.repo or current_repo()
-    if guided and not args.repo:
-        repo = ask("input", "--header", "Dépôt", "--placeholder", "propriétaire/nom", "--value", repo)
-    if not repo:
-        sys.exit("Dépôt inconnu : passer --repo propriétaire/nom, ou installer gum pour être guidé.")
     user = args.user or run("gh", "api", "user", "--jq", ".login").strip()
     if guided and not args.user:
         user = ask("input", "--header", "Compte GitHub", "--value", user)
@@ -516,6 +560,7 @@ def main():
     else:
         since, until = choose_period()
     until = min(until, date.today())
+    repo = args.repo or choose_repo(user, since, until, current_repo(), guided)
 
     print(f"Lecture des contributions de {user} à {repo}…", file=sys.stderr)
     data = gather(repo, user, since, until)

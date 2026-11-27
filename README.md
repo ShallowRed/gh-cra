@@ -17,13 +17,15 @@ gh extension install ShallowRed/gh-cra
 
 ## Usage
 
-Depuis le clone d'un dépôt, avec gum, sans option :
+Depuis n'importe quel dossier :
 
 ```bash
 gh cra
 ```
 
-Sans gum, ou dans un script :
+Avec gum, l'extension demande le compte, le mois, puis le dépôt parmi ceux où le compte a contribué ce mois-là, classés par nombre de contributions. Le dépôt du dossier courant est proposé en premier. Sans gum, elle prend le dépôt du dossier courant, ou le seul dépôt où le compte a contribué ; quand il y en a plusieurs, elle les liste et demande l'option `--repo`.
+
+Dans un script :
 
 ```bash
 gh cra --repo owner/name --user login --month 2026-11
